@@ -332,11 +332,14 @@ def test_audit_flagged_entries_have_expected_fields():
 # ── Guard pipeline with mocked upstream ───────────────────
 
 class _FakeResponse:
-    def __init__(self, status_code=200, payload=None):
+    def __init__(self, status_code=200, payload=None, bad_json=False):
         self.status_code = status_code
         self._payload = payload or {}
+        self._bad_json = bad_json
 
     def json(self):
+        if self._bad_json:
+            raise ValueError("not json")
         return self._payload
 
 
@@ -434,3 +437,46 @@ def test_guard_query_rate_limit_returns_429(monkeypatch):
     detail = r.json()["detail"]
     assert detail["error"] == "Rate limit exceeded"
     assert detail["reset_in_seconds"] == 30
+
+
+def test_guard_query_upstream_timeout(monkeypatch):
+    import app.main as main_mod
+    import httpx
+    fake = _fake_async_client(exc=httpx.ReadTimeout("slow"))
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", fake)
+
+    r = _guard_post("What is the boiling point of water?", "mock_upstream_timeout")
+    assert r.status_code == 200
+    assert r.json()["answer"] == "Upstream request timed out"
+
+
+def test_guard_query_upstream_generic_http_error(monkeypatch):
+    import app.main as main_mod
+    import httpx
+    fake = _fake_async_client(exc=httpx.RemoteProtocolError("bad"))
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", fake)
+
+    r = _guard_post("What is the boiling point of water?", "mock_upstream_proto")
+    assert r.status_code == 200
+    assert r.json()["answer"] == "Upstream request failed"
+
+
+def test_guard_query_upstream_invalid_json(monkeypatch):
+    import app.main as main_mod
+    fake = _fake_async_client(_FakeResponse(200, bad_json=True))
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", fake)
+
+    r = _guard_post("What is the boiling point of water?", "mock_upstream_badjson")
+    assert r.status_code == 200
+    assert r.json()["answer"] == "Upstream returned an invalid response"
+
+
+def test_guard_query_upstream_failure_is_logged(monkeypatch, caplog):
+    import app.main as main_mod
+    import httpx, logging
+    fake = _fake_async_client(exc=httpx.ReadTimeout("slow"))
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", fake)
+
+    with caplog.at_level(logging.ERROR, logger="llm_guardrails"):
+        _guard_post("What is the boiling point of water?", "mock_upstream_logged")
+    assert any("timed out" in rec.message for rec in caplog.records)
