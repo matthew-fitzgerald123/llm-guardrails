@@ -5,7 +5,8 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
 from typing import Any, Optional
-import httpx, uuid, time, os
+import httpx, uuid, time, os, logging
+import redis as redis_lib
 from dotenv import load_dotenv
 
 from app.database import get_db, engine
@@ -17,6 +18,8 @@ from app.rate_limiter import rate_limiter
 from app.replay_protector import replay_protector
 
 load_dotenv()
+
+logger = logging.getLogger("llm_guardrails")
 
 UPSTREAM_URL = os.getenv("UPSTREAM_URL", "http://localhost:8083")
 MAX_INPUT_TOKENS = int(os.getenv("MAX_INPUT_TOKENS", 2048))
@@ -45,13 +48,20 @@ async def guarded_query(req: GuardedRequest, db: Session = Depends(get_db)):
     flags = []
 
     # ── 1. Replay protection ───────────────────────────────
-    if req.nonce and replay_protector.is_replay(req.nonce):
+    try:
+        is_replay = bool(req.nonce) and replay_protector.is_replay(req.nonce)
+    except redis_lib.RedisError as exc:
+        _redis_unavailable(db, request_id, req.client_id, req.query, exc)
+    if is_replay:
         _log_blocked(db, request_id, req.client_id, req.query,
                      "replay_detected", [])
         raise HTTPException(409, "Duplicate request: nonce already seen")
 
     # ── 2. Rate limiting ──────────────────────────────────
-    rl = rate_limiter.check(req.client_id, tier=req.tier)
+    try:
+        rl = rate_limiter.check(req.client_id, tier=req.tier)
+    except redis_lib.RedisError as exc:
+        _redis_unavailable(db, request_id, req.client_id, req.query, exc)
     if not rl.allowed:
         _log_blocked(db, request_id, req.client_id, req.query,
                      "rate_limit_exceeded", flags)
@@ -318,6 +328,13 @@ def health():
     return {"status": "ok", "upstream": UPSTREAM_URL}
 
 # ── Helpers ────────────────────────────────────────────────
+
+def _redis_unavailable(db, request_id, client_id, query, exc):
+    """Fail closed: replay/rate checks cannot run, so reject with 503."""
+    logger.error("request_id=%s redis unavailable: %s",
+                 request_id, type(exc).__name__)
+    _log_blocked(db, request_id, client_id, query, "redis_unavailable", [])
+    raise HTTPException(503, "Guard backend unavailable")
 
 def _log_blocked(db, request_id, client_id, query, reason, flags):
     log = AuditLog(
