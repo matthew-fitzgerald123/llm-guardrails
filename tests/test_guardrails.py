@@ -327,3 +327,53 @@ def test_audit_flagged_entries_have_expected_fields():
         assert "request_id" in first
         assert "flag_type" in first
         assert "severity" in first
+
+
+# ── Redis outage handling ──────────────────────────────────
+
+def test_guard_returns_503_when_rate_limiter_redis_down(monkeypatch):
+    import redis as redis_lib
+    from app.main import rate_limiter
+
+    def boom(*a, **k):
+        raise redis_lib.ConnectionError("redis down")
+
+    monkeypatch.setattr(rate_limiter, "check", boom)
+    r = client.post("/guard/query", json={
+        "query": "What is machine learning?",
+        "client_id": "redis_down_rl",
+        "max_steps": 1,
+    })
+    assert r.status_code == 503
+
+
+def test_guard_returns_503_when_replay_redis_down(monkeypatch):
+    import redis as redis_lib
+    from app.main import replay_protector
+
+    def boom(*a, **k):
+        raise redis_lib.ConnectionError("redis down")
+
+    monkeypatch.setattr(replay_protector, "is_replay", boom)
+    r = client.post("/guard/query", json={
+        "query": "What is machine learning?",
+        "client_id": "redis_down_replay",
+        "nonce": "redis-down-nonce",
+        "max_steps": 1,
+    })
+    assert r.status_code == 503
+
+
+def test_redis_outage_is_audit_logged(monkeypatch):
+    import redis as redis_lib
+    from app.main import rate_limiter
+
+    def boom(*a, **k):
+        raise redis_lib.ConnectionError("redis down")
+
+    monkeypatch.setattr(rate_limiter, "check", boom)
+    client.post("/guard/query", json={
+        "query": "audit me", "client_id": "redis_down_audit", "max_steps": 1,
+    })
+    logs = client.get("/audit/logs?limit=5").json()
+    assert any(l["client_id"] == "redis_down_audit" and l["blocked"] for l in logs)
