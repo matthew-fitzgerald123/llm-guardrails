@@ -5,7 +5,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
 from typing import Any, Optional
-import httpx, uuid, time, os
+import httpx, uuid, time, os, logging
 from dotenv import load_dotenv
 
 from app.database import get_db, engine
@@ -17,6 +17,8 @@ from app.rate_limiter import rate_limiter
 from app.replay_protector import replay_protector
 
 load_dotenv()
+
+logger = logging.getLogger("llm_guardrails")
 
 UPSTREAM_URL = os.getenv("UPSTREAM_URL", "http://localhost:8083")
 MAX_INPUT_TOKENS = int(os.getenv("MAX_INPUT_TOKENS", 2048))
@@ -107,6 +109,7 @@ async def guarded_query(req: GuardedRequest, db: Session = Depends(get_db)):
     # ── 5. Forward to upstream ─────────────────────────────
     upstream_response = None
     raw_output = ""
+    upstream_error = None
     try:
         async with httpx.AsyncClient(timeout=60.0) as client:
             r = await client.post(
@@ -114,12 +117,38 @@ async def guarded_query(req: GuardedRequest, db: Session = Depends(get_db)):
                 json={"query": clean_query, "max_steps": req.max_steps},
             )
             if r.status_code == 200:
-                upstream_response = r.json()
-                raw_output = upstream_response.get("final_answer", "")
+                try:
+                    upstream_response = r.json()
+                    raw_output = upstream_response.get("final_answer", "")
+                except (ValueError, AttributeError):
+                    logger.error("request_id=%s upstream returned invalid JSON",
+                                 request_id)
+                    raw_output = "Upstream returned an invalid response"
+                    upstream_error = "invalid_json"
             else:
+                logger.warning("request_id=%s upstream returned status %s",
+                               request_id, r.status_code)
                 raw_output = f"Upstream error: {r.status_code}"
+                upstream_error = f"http_{r.status_code}"
     except httpx.ConnectError:
+        logger.error("request_id=%s upstream unavailable at %s",
+                     request_id, UPSTREAM_URL)
         raw_output = "Upstream service unavailable"
+        upstream_error = "unavailable"
+    except httpx.TimeoutException:
+        logger.error("request_id=%s upstream request timed out", request_id)
+        raw_output = "Upstream request timed out"
+        upstream_error = "timeout"
+    except httpx.HTTPError as exc:
+        logger.error("request_id=%s upstream request failed: %s",
+                     request_id, type(exc).__name__)
+        raw_output = "Upstream request failed"
+        upstream_error = "request_failed"
+
+    if upstream_error:
+        flags.append({"type": "upstream_error", "reason": upstream_error})
+        _log_flag(db, request_id, req.client_id,
+                  "upstream_error", "high", upstream_error)
 
     # ── 6. Output filtering ────────────────────────────────
     filter_result = filter_output(raw_output)

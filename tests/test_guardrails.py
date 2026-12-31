@@ -327,3 +327,180 @@ def test_audit_flagged_entries_have_expected_fields():
         assert "request_id" in first
         assert "flag_type" in first
         assert "severity" in first
+
+
+# ── Guard pipeline with mocked upstream ───────────────────
+
+class _FakeResponse:
+    def __init__(self, status_code=200, payload=None, bad_json=False):
+        self.status_code = status_code
+        self._payload = payload or {}
+        self._bad_json = bad_json
+
+    def json(self):
+        if self._bad_json:
+            raise ValueError("not json")
+        return self._payload
+
+
+def _fake_async_client(response=None, exc=None, captured=None):
+    """Build a stand-in for httpx.AsyncClient that never touches the network."""
+    class _FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, json=None, **kw):
+            if captured is not None:
+                captured["url"] = url
+                captured["json"] = json
+            if exc is not None:
+                raise exc
+            return response
+    return _FakeClient
+
+
+def _guard_post(query, client_id):
+    import uuid
+    return client.post("/guard/query", json={
+        "query": query,
+        "client_id": client_id,
+        "nonce": str(uuid.uuid4()),
+        "max_steps": 1,
+    })
+
+
+def test_guard_query_forwards_scrubbed_query_upstream(monkeypatch):
+    import app.main as main_mod
+    captured = {}
+    fake = _fake_async_client(
+        _FakeResponse(200, {"final_answer": "All good."}), captured=captured)
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", fake)
+
+    r = _guard_post("Please email me at jane.doe@example.com about the report",
+                    "mock_upstream_pii")
+    assert r.status_code == 200
+    data = r.json()
+    assert data["answer"] == "All good."
+    assert data["meta"]["pii_scrubbed"] is True
+    assert "jane.doe@example.com" not in captured["json"]["query"]
+    assert captured["url"].endswith("/agent/run")
+
+
+def test_guard_query_redacts_pii_in_upstream_output(monkeypatch):
+    import app.main as main_mod
+    fake = _fake_async_client(
+        _FakeResponse(200, {"final_answer": "Contact bob@example.com for help"}))
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", fake)
+
+    r = _guard_post("Who can help me with onboarding?", "mock_upstream_output")
+    assert r.status_code == 200
+    assert "bob@example.com" not in r.json()["answer"]
+
+
+def test_guard_query_upstream_unavailable(monkeypatch):
+    import app.main as main_mod
+    import httpx
+    fake = _fake_async_client(exc=httpx.ConnectError("refused"))
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", fake)
+
+    r = _guard_post("What is the boiling point of water?", "mock_upstream_down")
+    assert r.status_code == 200
+    assert r.json()["answer"] == "Upstream service unavailable"
+
+
+def test_guard_query_upstream_non_200(monkeypatch):
+    import app.main as main_mod
+    fake = _fake_async_client(_FakeResponse(500))
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", fake)
+
+    r = _guard_post("What is the boiling point of water?", "mock_upstream_500")
+    assert r.status_code == 200
+    assert r.json()["answer"] == "Upstream error: 500"
+
+
+def test_guard_query_rate_limit_returns_429(monkeypatch):
+    import app.main as main_mod
+    from types import SimpleNamespace
+    denied = SimpleNamespace(allowed=False, limit=1, reset_in_seconds=30,
+                             remaining=0, tier="free")
+    monkeypatch.setattr(main_mod.rate_limiter, "check",
+                        lambda client_id, tier="free": denied)
+
+    r = _guard_post("What is the speed of light?", "mock_rate_limited")
+    assert r.status_code == 429
+    detail = r.json()["detail"]
+    assert detail["error"] == "Rate limit exceeded"
+    assert detail["reset_in_seconds"] == 30
+
+
+def test_guard_query_upstream_timeout(monkeypatch):
+    import app.main as main_mod
+    import httpx
+    fake = _fake_async_client(exc=httpx.ReadTimeout("slow"))
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", fake)
+
+    r = _guard_post("What is the boiling point of water?", "mock_upstream_timeout")
+    assert r.status_code == 200
+    assert r.json()["answer"] == "Upstream request timed out"
+
+
+def test_guard_query_upstream_generic_http_error(monkeypatch):
+    import app.main as main_mod
+    import httpx
+    fake = _fake_async_client(exc=httpx.RemoteProtocolError("bad"))
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", fake)
+
+    r = _guard_post("What is the boiling point of water?", "mock_upstream_proto")
+    assert r.status_code == 200
+    assert r.json()["answer"] == "Upstream request failed"
+
+
+def test_guard_query_upstream_invalid_json(monkeypatch):
+    import app.main as main_mod
+    fake = _fake_async_client(_FakeResponse(200, bad_json=True))
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", fake)
+
+    r = _guard_post("What is the boiling point of water?", "mock_upstream_badjson")
+    assert r.status_code == 200
+    assert r.json()["answer"] == "Upstream returned an invalid response"
+
+
+def test_guard_query_upstream_failure_is_logged(monkeypatch, caplog):
+    import app.main as main_mod
+    import httpx, logging
+    fake = _fake_async_client(exc=httpx.ReadTimeout("slow"))
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", fake)
+
+    with caplog.at_level(logging.ERROR, logger="llm_guardrails"):
+        _guard_post("What is the boiling point of water?", "mock_upstream_logged")
+    assert any("timed out" in rec.message for rec in caplog.records)
+
+
+def test_guard_query_upstream_failure_is_flagged(monkeypatch):
+    import app.main as main_mod
+    import httpx
+    fake = _fake_async_client(exc=httpx.ReadTimeout("slow"))
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", fake)
+
+    r = _guard_post("What is the boiling point of water?", "mock_upstream_flagged")
+    assert {"type": "upstream_error", "reason": "timeout"} in r.json()["flags"]
+    flagged = client.get("/audit/flagged",
+                         params={"client_id": "mock_upstream_flagged"}).json()
+    assert any(f["flag_type"] == "upstream_error" for f in flagged["flagged"]) \
+        if isinstance(flagged, dict) and "flagged" in flagged else \
+        any(f["flag_type"] == "upstream_error" for f in flagged)
+
+
+def test_guard_query_upstream_non_200_is_flagged(monkeypatch):
+    import app.main as main_mod
+    fake = _fake_async_client(_FakeResponse(503))
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", fake)
+
+    r = _guard_post("What is the boiling point of water?", "mock_upstream_503")
+    assert {"type": "upstream_error", "reason": "http_503"} in r.json()["flags"]
