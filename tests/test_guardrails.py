@@ -480,3 +480,27 @@ def test_guard_query_upstream_failure_is_logged(monkeypatch, caplog):
     with caplog.at_level(logging.ERROR, logger="llm_guardrails"):
         _guard_post("What is the boiling point of water?", "mock_upstream_logged")
     assert any("timed out" in rec.message for rec in caplog.records)
+
+
+def test_guard_query_upstream_failure_is_flagged(monkeypatch):
+    import app.main as main_mod
+    import httpx
+    fake = _fake_async_client(exc=httpx.ReadTimeout("slow"))
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", fake)
+
+    r = _guard_post("What is the boiling point of water?", "mock_upstream_flagged")
+    assert {"type": "upstream_error", "reason": "timeout"} in r.json()["flags"]
+    flagged = client.get("/audit/flagged",
+                         params={"client_id": "mock_upstream_flagged"}).json()
+    assert any(f["flag_type"] == "upstream_error" for f in flagged["flagged"]) \
+        if isinstance(flagged, dict) and "flagged" in flagged else \
+        any(f["flag_type"] == "upstream_error" for f in flagged)
+
+
+def test_guard_query_upstream_non_200_is_flagged(monkeypatch):
+    import app.main as main_mod
+    fake = _fake_async_client(_FakeResponse(503))
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", fake)
+
+    r = _guard_post("What is the boiling point of water?", "mock_upstream_503")
+    assert {"type": "upstream_error", "reason": "http_503"} in r.json()["flags"]

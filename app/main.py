@@ -109,6 +109,7 @@ async def guarded_query(req: GuardedRequest, db: Session = Depends(get_db)):
     # ── 5. Forward to upstream ─────────────────────────────
     upstream_response = None
     raw_output = ""
+    upstream_error = None
     try:
         async with httpx.AsyncClient(timeout=60.0) as client:
             r = await client.post(
@@ -123,21 +124,31 @@ async def guarded_query(req: GuardedRequest, db: Session = Depends(get_db)):
                     logger.error("request_id=%s upstream returned invalid JSON",
                                  request_id)
                     raw_output = "Upstream returned an invalid response"
+                    upstream_error = "invalid_json"
             else:
                 logger.warning("request_id=%s upstream returned status %s",
                                request_id, r.status_code)
                 raw_output = f"Upstream error: {r.status_code}"
+                upstream_error = f"http_{r.status_code}"
     except httpx.ConnectError:
         logger.error("request_id=%s upstream unavailable at %s",
                      request_id, UPSTREAM_URL)
         raw_output = "Upstream service unavailable"
+        upstream_error = "unavailable"
     except httpx.TimeoutException:
         logger.error("request_id=%s upstream request timed out", request_id)
         raw_output = "Upstream request timed out"
+        upstream_error = "timeout"
     except httpx.HTTPError as exc:
         logger.error("request_id=%s upstream request failed: %s",
                      request_id, type(exc).__name__)
         raw_output = "Upstream request failed"
+        upstream_error = "request_failed"
+
+    if upstream_error:
+        flags.append({"type": "upstream_error", "reason": upstream_error})
+        _log_flag(db, request_id, req.client_id,
+                  "upstream_error", "high", upstream_error)
 
     # ── 6. Output filtering ────────────────────────────────
     filter_result = filter_output(raw_output)
